@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::exif;
 use crate::image::{ImageError, check_size};
-use crate::{Image, orient};
+use crate::{Image, orient, pillow};
 
 /// Why a picture could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +47,7 @@ pub enum DecodeError {
     /// decoder memory than its limit, the working memory for its size and
     /// file plus [`WEBP_TABLE_BYTES`]. Pillow may open it. (`image-webp`
     /// 0.2.5 does not count lossless Huffman tables yet: see the README.)
+    /// With [`Colours::Viewer`], also every CMYK picture.
     Unsupported(String),
 }
 
@@ -235,6 +236,41 @@ pub enum Format {
     Avif,
 }
 
+/// The colours a picture gets where 8-bit RGB cannot hold all the file has:
+/// transparency, and 16-bit grey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Colours {
+    /// As Pillow's `convert("RGB")` gives them: transparency is dropped,
+    /// which shows whatever colour is stored under it, and 16-bit grey is
+    /// clipped at 255, which makes most of it white.
+    Plain,
+    /// As a viewer shows them: over white, as Pillow's `alpha_composite`
+    /// puts them there, and 16-bit grey by its high byte. A CMYK picture
+    /// is refused with [`DecodeError::Unsupported`], because its colours
+    /// need its ICC profile and this crate applies none.
+    Viewer,
+}
+
+impl Colours {
+    /// The RGB of one pixel with transparency.
+    #[inline]
+    pub(crate) fn rgba(self, [r, g, b, a]: [u8; 4]) -> [u8; 3] {
+        match self {
+            Colours::Plain => [r, g, b],
+            Colours::Viewer => [r, g, b].map(|c| pillow::over_white(c, a)),
+        }
+    }
+
+    /// The 8 bits of one 16-bit grey sample.
+    #[inline]
+    pub(crate) fn grey16(self, v: u16) -> u8 {
+        match self {
+            Colours::Plain => v.min(255) as u8,
+            Colours::Viewer => (v >> 8) as u8,
+        }
+    }
+}
+
 /// The major brands pillow-heif's plugin accepts. It is registered before
 /// Pillow's AVIF plugin, so it is asked first about `mif1` and `msf1`.
 const HEIF_BRANDS: [&[u8; 4]; 10] = [
@@ -255,7 +291,8 @@ fn major_brand(data: &[u8]) -> Option<&[u8]> {
 /// the backend would turn it by.
 #[derive(Debug, Clone)]
 pub struct Decoded {
-    /// The pixels as `Image.open(path).convert("RGB")` gives them.
+    /// The pixels as `Image.open(path).convert("RGB")` gives them, or in
+    /// the [`Colours`] asked for.
     pub image: Image,
     /// 1 to 8; see [`crate::exif`].
     pub orientation: u16,
@@ -320,34 +357,62 @@ pub fn sniff(data: &[u8]) -> Option<Format> {
 /// WebP's Huffman tables, which `image-webp` 0.2.5 does not count (see the
 /// README's known gap).
 pub fn decode(data: &[u8]) -> Result<Decoded, DecodeError> {
-    decode_until(data, None)
+    decode_as(data, Colours::Plain)
 }
 
-/// [`decode`], giving up on a JPEG soon after `cancel` is set, with whatever
+/// [`decode`], in the colours asked for.
+///
+/// # Errors
+///
+/// As [`decode`], and [`DecodeError::Unsupported`] for a CMYK picture when
+/// `colours` is [`Colours::Viewer`].
+pub fn decode_as(data: &[u8], colours: Colours) -> Result<Decoded, DecodeError> {
+    decode_until(data, colours, None)
+}
+
+/// [`decode_as`], giving up on a JPEG soon after `cancel` is set, with whatever
 /// error `zune-jpeg`'s stop becomes: a caller that gave a flag reads it to
 /// tell a cancelled picture from a damaged one.
 pub(crate) fn decode_until(
     data: &[u8],
+    colours: Colours,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Decoded, DecodeError> {
     let format = sniff(data).ok_or(DecodeError::Format)?;
     let (image, meta) = match format {
-        Format::Jpeg => (
-            decode_jpeg_as(data, true, cancel)?,
-            exif::jpeg_metadata(data),
-        ),
+        Format::Jpeg => {
+            if colours == Colours::Viewer && jpeg_size(data)?.2 == 4 {
+                return Err(cmyk_in_viewer_colours());
+            }
+            (
+                decode_jpeg_as(data, true, cancel)?,
+                exif::jpeg_metadata(data),
+            )
+        }
         Format::Png => (
-            decode_png(data)?,
+            decode_png(data, colours)?,
             exif::png_metadata(data).map_err(corrupt)?,
         ),
-        Format::Webp => (decode_webp(data)?, exif::webp_metadata(data)),
+        Format::Webp => (
+            into_rgb(decode_webp(data)?, colours)?,
+            exif::webp_metadata(data),
+        ),
         // Pillow reads no EXIF from either.
-        Format::Gif => (crate::gif::decode(data)?, exif::Metadata::default()),
-        Format::Bmp => (crate::bmp::decode(data)?, exif::Metadata::default()),
+        Format::Gif => (
+            crate::gif::decode_as(data, colours)?,
+            exif::Metadata::default(),
+        ),
+        Format::Bmp => (
+            crate::bmp::decode_as(data, colours)?,
+            exif::Metadata::default(),
+        ),
         // Pillow turns a TIFF upright as it loads it, so nothing is left to
         // turn.
-        Format::Tiff => (crate::tiff::decode(data)?, exif::Metadata::default()),
-        Format::Heif | Format::Avif => return decode_isobmff(data, format),
+        Format::Tiff => (
+            crate::tiff::decode_as(data, colours)?,
+            exif::Metadata::default(),
+        ),
+        Format::Heif | Format::Avif => return decode_isobmff(data, format, colours),
     };
     Ok(Decoded {
         image,
@@ -358,10 +423,10 @@ pub(crate) fn decode_until(
 
 /// HEIC, HEIF and AVIF, through the libraries the backend's plugins use.
 #[cfg(feature = "native")]
-fn decode_isobmff(data: &[u8], format: Format) -> Result<Decoded, DecodeError> {
+fn decode_isobmff(data: &[u8], format: Format, colours: Colours) -> Result<Decoded, DecodeError> {
     use crate::heif::Outcome;
     if format == Format::Heif {
-        match crate::heif::decode(data)? {
+        match crate::heif::decode(data, colours)? {
             Outcome::Decoded(image, orientation) => {
                 return Ok(Decoded {
                     image,
@@ -376,7 +441,7 @@ fn decode_isobmff(data: &[u8], format: Format) -> Result<Decoded, DecodeError> {
     }
     let (image, orientation) = crate::avif::decode(data)?;
     Ok(Decoded {
-        image,
+        image: into_rgb(image, colours)?,
         orientation,
         format: Format::Avif,
     })
@@ -384,7 +449,7 @@ fn decode_isobmff(data: &[u8], format: Format) -> Result<Decoded, DecodeError> {
 
 /// Without the `native` feature there is no HEIC, HEIF or AVIF decoder.
 #[cfg(not(feature = "native"))]
-fn decode_isobmff(_data: &[u8], format: Format) -> Result<Decoded, DecodeError> {
+fn decode_isobmff(_data: &[u8], format: Format, _colours: Colours) -> Result<Decoded, DecodeError> {
     Err(DecodeError::Unsupported(format!(
         "{format:?}: libpixlstash was built without the native feature"
     )))
@@ -408,6 +473,31 @@ pub(crate) fn extend_rgb(rgb: &mut Vec<u8>, samples: &[u8], channels: usize) {
         ),
         _ => rgb.extend(samples.iter().flat_map(|&v| [v, v, v])),
     }
+}
+
+/// A decoded picture in three channels: grey repeated, and RGBA in the
+/// colours asked for. RGBA is changed where it stands, because a copy of a
+/// large picture is what runs out of memory.
+fn into_rgb(image: Image, colours: Colours) -> Result<Image, DecodeError> {
+    let (width, height, channels) = (image.width(), image.height(), image.channels());
+    let mut data = image.into_data();
+    match channels {
+        1 => {
+            let mut rgb = with_capacity(width * height * 3)?;
+            extend_rgb(&mut rgb, &data, 1);
+            data = rgb;
+        }
+        4 => {
+            for i in 0..width * height {
+                let at = i * 4;
+                let rgb = colours.rgba([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+                data[i * 3..i * 3 + 3].copy_from_slice(&rgb);
+            }
+            data.truncate(width * height * 3);
+        }
+        _ => {}
+    }
+    Ok(Image::new(width, height, 3, data)?)
 }
 
 /// Pixel `x` of a row packed `bits` (1, 2 or 4) to a sample, first pixel in
@@ -476,6 +566,11 @@ pub(crate) fn jpeg_size(data: &[u8]) -> Result<(usize, usize, usize), DecodeErro
         .ok_or_else(|| corrupt("no frame header"))?
         .num_components();
     Ok((width, height, components))
+}
+
+/// Why [`Colours::Viewer`] refuses a CMYK picture.
+pub(crate) fn cmyk_in_viewer_colours() -> DecodeError {
+    DecodeError::Unsupported("CMYK in viewer colours, which need its ICC profile applied".into())
 }
 
 fn decode_jpeg_with(
@@ -603,7 +698,7 @@ fn first_scan(data: &[u8]) -> Option<usize> {
     None
 }
 
-fn decode_png(data: &[u8]) -> Result<Image, DecodeError> {
+fn decode_png(data: &[u8], colours: Colours) -> Result<Image, DecodeError> {
     use png::{BitDepth, ColorType, Transformations};
 
     // The default limit of 64 MiB bounds what the decoder allocates for
@@ -620,6 +715,10 @@ fn decode_png(data: &[u8]) -> Result<Image, DecodeError> {
     let header = decoder.read_header_info().map_err(corrupt)?;
     let (width, height) = (header.width as usize, header.height as usize);
     let stored = header.color_type;
+    let indexed = colours == Colours::Viewer && stored == ColorType::Indexed;
+    if indexed {
+        decoder.set_transformations(Transformations::IDENTITY);
+    }
     check_size(width, height)?;
     let mut reader = decoder.read_info().map_err(corrupt)?;
     // png 0.18.1 panics when it expands a palette that ends inside a colour.
@@ -646,26 +745,81 @@ fn decode_png(data: &[u8]) -> Result<Image, DecodeError> {
     let bytes_per_sample = if wide { 2 } else { 1 };
 
     let mut rgb = with_capacity(width * height * 3)?;
+    if indexed {
+        let lookup = png_palette(reader.info())?;
+        let bits = bit_depth as u8;
+        for row in buffer.chunks_exact((width * usize::from(bits)).div_ceil(8)) {
+            rgb.extend((0..width).flat_map(|x| {
+                let i = if bits == 8 {
+                    row[x]
+                } else {
+                    index_at(row, x, bits)
+                };
+                lookup[usize::from(i)]
+            }));
+        }
+        return Ok(Image::new(width, height, 3, rgb)?);
+    }
+    // The one transparent colour `tRNS` gives a grey or RGB picture. Pillow
+    // compares the low byte of each value with the 8-bit pixel, and leaves
+    // out 16-bit grey's.
+    let clear = match (stored, reader.info().trns.as_deref()) {
+        (ColorType::Grayscale, Some(&[v])) => Some([v; 3]),
+        (ColorType::Rgb, Some(&[r, g, b] | &[_, r, _, g, _, b, ..])) => Some([r, g, b]),
+        _ => None,
+    };
     for pixel in buffer.chunks_exact(channels * bytes_per_sample) {
         // Sample `i`: its high byte for 16 bits, as Pillow's `;16B` unpackers
         // take it.
         let sample = |i: usize| pixel[i * bytes_per_sample];
-        match (stored, channels) {
+        let [r, g, b] = match (stored, channels) {
             // 16-bit grey opens as mode I;16 (with or without tRNS, which
             // EXPAND turns into an alpha channel), and I;16 to RGB clips.
             (ColorType::Grayscale, _) if wide => {
-                let v = u16::from_be_bytes([pixel[0], pixel[1]]).min(255) as u8;
-                rgb.extend([v, v, v]);
+                [colours.grey16(u16::from_be_bytes([pixel[0], pixel[1]])); 3]
             }
-            (_, 1 | 2) => {
-                let v = sample(0);
-                rgb.extend([v, v, v]);
-            }
-            (_, 3 | 4) => rgb.extend([sample(0), sample(1), sample(2)]),
+            (_, 1 | 2) => [sample(0); 3],
+            (_, 3 | 4) => [sample(0), sample(1), sample(2)],
             _ => return Err(corrupt(format!("{channels} channels after expansion"))),
-        }
+        };
+        let alpha = match stored {
+            _ if colours == Colours::Plain => 255,
+            ColorType::GrayscaleAlpha => sample(1),
+            ColorType::Rgba => sample(3),
+            _ if clear == Some([r, g, b]) => 0,
+            _ => 255,
+        };
+        rgb.extend(colours.rgba([r, g, b, alpha]));
     }
     Ok(Image::new(width, height, 3, rgb)?)
+}
+
+/// A PNG palette over white, by the alpha `tRNS` gives each entry. As in
+/// Pillow, an index past the end of the palette is black, and a `tRNS`
+/// longer than the palette holds alphas for those too, which the `png`
+/// crate's own expansion does not do.
+fn png_palette(info: &png::Info<'_>) -> Result<[[u8; 3]; 256], DecodeError> {
+    let palette = info.palette.as_deref();
+    let palette = palette.ok_or_else(|| corrupt("a palette picture without a palette"))?;
+    let mut trns = info.trns.as_deref().unwrap_or_default();
+    // Pillow keeps a chunk of one 0 and any 255s as the place of the 0. The
+    // pattern it finds them with lets a newline follow, so a last alpha of
+    // 10 is lost.
+    if let Some(rest) = trns.strip_suffix(b"\n")
+        && rest.iter().all(|&a| a == 0 || a == 255)
+        && rest.iter().filter(|&&a| a == 0).count() == 1
+    {
+        trns = rest;
+    }
+    let mut alphas = [255; 256];
+    for (alpha, &stored) in alphas.iter_mut().zip(trns) {
+        *alpha = stored;
+    }
+    Ok(std::array::from_fn(|i| {
+        let entry = palette.as_chunks().0.get(i);
+        let [r, g, b] = entry.copied().unwrap_or_default();
+        Colours::Viewer.rgba([r, g, b, alphas[i]])
+    }))
 }
 
 /// Read every row of the image into `buffer`, and stop there.
@@ -795,13 +949,8 @@ fn decode_webp(data: &[u8]) -> Result<Image, DecodeError> {
             )),
             other => corrupt(other),
         })?;
-    if decoder.has_alpha() {
-        let mut rgb = with_capacity(width * height * 3)?;
-        extend_rgb(&mut rgb, &buffer, 4);
-        Ok(Image::new(width, height, 3, rgb)?)
-    } else {
-        Ok(Image::new(width, height, 3, buffer)?)
-    }
+    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    Ok(Image::new(width, height, channels, buffer)?)
 }
 
 /// The first picture of an extended (`VP8X`) WebP, in a container that

@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::batch::{Panicked, guarded, parallel_map};
-use crate::decode::{self, DecodeError};
+use crate::decode::{self, Colours, DecodeError};
 use crate::image::{Image, ImageError, ImageView};
 use crate::pillow::{self, Filter};
 use crate::preprocess;
@@ -153,14 +153,19 @@ pub fn clip_prepare<'a>(picture: impl Into<ImageView<'a>>) -> Result<ClipPrepare
 ///
 /// See [`PrepareError`].
 pub fn clip_prepare_file(path: &Path) -> Result<ClipPrepared, PrepareError> {
-    clip_prepare(&read_upright(path, None)?)
+    clip_prepare(&read_upright(path, Colours::Plain, None)?)
 }
 
-/// The picture in the file at `path`, turned upright, in RGB, or
-/// [`PrepareError::Cancelled`] if `cancel` stops the decode.
-fn read_upright(path: &Path, cancel: Option<&Arc<AtomicBool>>) -> Result<Image, PrepareError> {
+/// The picture in the file at `path`, turned upright, in RGB and in the
+/// `colours` asked for, or [`PrepareError::Cancelled`] if `cancel` stops the
+/// decode.
+fn read_upright(
+    path: &Path,
+    colours: Colours,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Image, PrepareError> {
     let bytes = decode::read_file(path)?;
-    let decoded = decode::decode_until(&bytes, cancel).map_err(|e| {
+    let decoded = decode::decode_until(&bytes, colours, cancel).map_err(|e| {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             PrepareError::Cancelled
         } else {
@@ -171,17 +176,18 @@ fn read_upright(path: &Path, cancel: Option<&Arc<AtomicBool>>) -> Result<Image, 
     Ok(decoded.upright()?)
 }
 
-/// [`clip_prepare_file`] for each of `paths`, `workers` pictures at a time,
-/// in the order given. Once `cancel` is set, pictures not yet started are
-/// [`PrepareError::Cancelled`], and so is a JPEG still being decoded, which
-/// stops part way; other pictures under way finish.
+/// [`clip_prepare_file`] for each of `paths`, in the `colours` asked for,
+/// `workers` pictures at a time, in the order given. Once `cancel` is set,
+/// pictures not yet started are [`PrepareError::Cancelled`], and so is a JPEG
+/// still being decoded, which stops part way; other pictures under way finish.
 pub fn clip_prepare_files(
     paths: &[PathBuf],
+    colours: Colours,
     workers: usize,
     cancel: &Arc<AtomicBool>,
 ) -> Vec<Result<ClipPrepared, PrepareError>> {
     each_picture(paths.len(), workers, cancel, |i| {
-        clip_prepare(&read_upright(&paths[i], Some(cancel))?)
+        clip_prepare(&read_upright(&paths[i], colours, Some(cancel))?)
     })
 }
 
@@ -381,7 +387,7 @@ fn tagger_prepare_files(
         "the crops need one face entry for each path"
     );
     each_picture(paths.len(), workers, cancel, |i| {
-        let picture = read_upright(&paths[i], Some(cancel))?;
+        let picture = read_upright(&paths[i], Colours::Plain, Some(cancel))?;
         let crop = match crops {
             Some(crops) => quality_crop(&picture, crops.faces[i], crops)?,
             None => None,
@@ -434,7 +440,7 @@ mod tests {
     fn a_cancelled_batch_starts_no_picture() {
         let cancel = Arc::new(AtomicBool::new(true));
         let paths = vec![PathBuf::from("/nonexistent/a.png"); 3];
-        let results = clip_prepare_files(&paths, 2, &cancel);
+        let results = clip_prepare_files(&paths, Colours::Plain, 2, &cancel);
         assert!(
             results
                 .iter()
@@ -525,7 +531,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 AtomicBool::store(&cancel, true, Ordering::Relaxed);
             });
-            clip_prepare_files(std::slice::from_ref(&path), 1, &cancel)
+            clip_prepare_files(std::slice::from_ref(&path), Colours::Plain, 1, &cancel)
         });
         std::fs::remove_file(&path).unwrap();
         assert!(
