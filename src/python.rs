@@ -650,9 +650,8 @@ fn rows<'py>(
 /// profile and this module applies none.
 ///
 /// In both modes, a ``ValueError`` does not always mean a damaged file.
-/// Pillow opens some files that fail here, for example a fax or planar TIFF,
-/// a 12-bit grey TIFF, and a lossy WebP marked as transparent without any
-/// transparency data. A caller that needs these should use Pillow.
+/// Pillow opens some files that fail here, for example a fax or planar TIFF
+/// and a 12-bit grey TIFF. A caller that needs these should use Pillow.
 #[pyfunction]
 #[pyo3(signature = (paths, workers = None, cancel = None, *, viewer_colours = false))]
 fn clip_prepare_files<'py>(
