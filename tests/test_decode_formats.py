@@ -858,6 +858,28 @@ def test_large_jpeg_tables_for_many_strips_do_not_take_long(where):
     assert _assert_same(data, where) == "same"
 
 
+@pytest.mark.parametrize(
+    ("codec", "outcome"), [("jpeg", "same"), ("packbits", "refused")]
+)
+def test_a_strip_is_read_only_as_far_as_libtiff_reads_it(codec, outcome):
+    """Of a strip over 1 MiB, libtiff reads ten times its decoded size and 4096
+    bytes. Here 10 MB that decode to nothing are in the strip: behind a JPEG's
+    scan, for 3,000 strips, or in front of the PackBits data."""
+    raw = bytes(16 * 8 * 3)
+    if codec == "jpeg":
+        tables, strip = _jpeg_parts(raw, 90)
+        strip = strip[:-2] + bytes(10_000_000) + strip[-2:]
+        data = _jpeg_strips(tables, [b""] * 2999 + [strip])
+    else:
+        strip = b"\x80" * 10_000_000 + _libtiff_strip(raw, 16, 8, codec)
+        # More rows in a strip than the picture has: only the picture's count.
+        data = _rgb_strip_tiff(strip, 16, 8, 32773, **{"278": (4, [1 << 20])})
+    start = time.monotonic()
+    assert _assert_same(data, codec) == outcome
+    seconds = time.monotonic() - start
+    assert seconds < 5, seconds
+
+
 def test_a_strip_without_a_byte_count_runs_to_the_end_of_the_file():
     """libtiff estimates a single strip's missing byte count."""
     raw = bytes(range(256)) * 3

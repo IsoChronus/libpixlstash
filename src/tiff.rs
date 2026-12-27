@@ -1003,6 +1003,12 @@ fn read_compressed(
         let tiles = across.saturating_mul(ysize.div_ceil(chunk_rows));
         within_budget(tiles.saturating_mul(chunk_rows * row_bytes), picture)?;
     }
+    let whole = row_bytes
+        * if tiled {
+            chunk_rows
+        } else {
+            chunk_rows.min(ysize)
+        };
     // A strip or tile that is not in the file fails the picture, wherever
     // it is: every one is checked before anything is decoded.
     let chunk = |index: usize| -> Result<&[u8], DecodeError> {
@@ -1017,6 +1023,12 @@ fn read_compressed(
         if count == 0 {
             return Err(corrupt(format!("strip or tile {index} is empty")));
         }
+        // libtiff reads no more of a strip or tile over 1 MiB than this.
+        let count = if count > 1 << 20 && (count - 4096) / 10 > whole {
+            whole * 10 + 4096
+        } else {
+            count
+        };
         offset
             .checked_add(count)
             .and_then(|end| data.get(offset..end))
