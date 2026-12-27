@@ -306,6 +306,113 @@ def _patch_libavif_unknown_properties(avif: Path) -> None:
     )
 
 
+def _patch_libavif_joined_data(avif: Path) -> None:
+    """Free an item's joined data as soon as nothing reads it.
+
+    When the file holds an item's data in several places, libavif joins them in
+    a new buffer. It made the buffers of all the tiles before it decoded the
+    first one, and kept each buffer until the file was closed. Now:
+
+    - A tile's data is read just before the tile is decoded.
+    - The buffer goes to dav1d, which frees it when no frame needs it any more.
+      This is only for a file with one picture, because the layers of a
+      progressive one share the buffer. Freeing it straight after the decode
+      would be too early: dav1d can still hold a part of a frame that the data
+      did not finish.
+    - The buffer of an EXIF or XMP item is freed once the picture has its copy.
+
+    An item that is read again is joined again.
+    """
+    read = avif / "src" / "read.c"
+    _patch_once(
+        read,
+        """\
+            sample->partialData = item->partialMergedExtents;
+""",
+        """\
+            sample->partialData = item->partialMergedExtents;
+            if (item->ownsMergedExtents && !partialByteCount && !offset && decoder->imageCount == 1) {
+                // libpixlstash: the sample takes the joined data over from the item.
+                sample->ownsData = AVIF_TRUE;
+                sample->partialData = AVIF_FALSE;
+                item->ownsMergedExtents = AVIF_FALSE;
+                memset(&item->mergedExtents, 0, sizeof(item->mergedExtents));
+            }
+""",
+    )
+    _patch_once(
+        read,
+        """\
+
+        avifDecodeSample * sample = &tile->input->samples.sample[nextImageIndex];
+        avifResult prepareResult = avifDecoderPrepareSample(decoder, sample, 0);
+        if (prepareResult != AVIF_RESULT_OK) {
+            return prepareResult;
+        }
+""",
+        "",
+    )
+    _patch_once(
+        read,
+        """\
+        const avifDecodeSample * sample = &tile->input->samples.sample[nextImageIndex];
+        if (sample->data.size < sample->size) {
+""",
+        """\
+        avifDecodeSample * sample = &tile->input->samples.sample[nextImageIndex];
+        // libpixlstash: read here, not for all tiles before the first decode.
+        AVIF_CHECKRES(avifDecoderPrepareSample(decoder, sample, 0));
+        if (sample->data.size < sample->size) {
+""",
+    )
+    _patch_once(
+        read,
+        """\
+            AVIF_CHECKRES(avifImageSetMetadataXMP(image, xmpContents.data, xmpContents.size));
+        }
+""",
+        """\
+            AVIF_CHECKRES(avifImageSetMetadataXMP(image, xmpContents.data, xmpContents.size));
+        }
+        if (item->ownsMergedExtents) {
+            avifRWDataFree(&item->mergedExtents); // libpixlstash: the image has its own copy.
+        }
+""",
+    )
+    dav1d = avif / "src" / "codec_dav1d.c"
+    _patch_once(
+        dav1d,
+        """\
+    // This data is owned by the decoder; nothing to free here
+    (void)buf;
+    (void)cookie;
+""",
+        """\
+    (void)buf;
+    avifFree(cookie); // libpixlstash: the data the sample handed over, or NULL.
+""",
+    )
+    _patch_once(
+        dav1d,
+        """\
+    if (dav1d_data_wrap(&dav1dData, sample->data.data, sample->data.size, avifDav1dFreeCallback, NULL) != 0) {
+        return AVIF_FALSE;
+    }
+""",
+        """\
+    void * handedOver = sample->ownsData ? (void *)sample->data.data : NULL;
+    if (dav1d_data_wrap(&dav1dData, sample->data.data, sample->data.size, avifDav1dFreeCallback, handedOver) != 0) {
+        return AVIF_FALSE;
+    }
+    if (handedOver) {
+        // libpixlstash: dav1d frees the data now. The sample is read again if it is decoded again.
+        memset(&((avifDecodeSample *)sample)->data, 0, sizeof(sample->data));
+        ((avifDecodeSample *)sample)->ownsData = AVIF_FALSE;
+    }
+""",
+    )
+
+
 def _cmake(
     source: Path, build: Path, prefix: Path, options: list[str], jobs: int
 ) -> None:
@@ -443,6 +550,7 @@ def main() -> None:
         _patch_dav1d_for_msvc(dav1d)
     _checkout("libyuv", avif / "ext" / "libyuv")
     _patch_libavif_unknown_properties(avif)
+    _patch_libavif_joined_data(avif)
     _cmake(avif, builds / "libavif", prefix, LIBAVIF_OPTIONS, args.jobs)
     for name in ("yuv", "dav1d"):
         if not any((prefix / "lib").glob(f"*{name}.*")):

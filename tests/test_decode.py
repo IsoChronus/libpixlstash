@@ -549,6 +549,7 @@ def _avif_naming_data_again(kind: str, count: int) -> bytes:
     config = avif.index(b"av1C") - 4
     config = avif[config : config + struct.unpack_from(">I", avif, config)[0]]
     size = _bmff(b"ispe", struct.pack(">3I", 0, 64, 64))
+    added = len(avif) + 8
     # Property 2 is the decoder's settings. 0x80 marks one a reader must know.
     if kind == "unknown-property":
         return _avif_with_items(
@@ -559,6 +560,35 @@ def _avif_naming_data_again(kind: str, count: int) -> bytes:
             [size, config, _bmff(b"test", bytes(1 << 16))],
             [b"\1\x82", *[b"\3" * 255] * count],
         )
+    if kind == "cells":
+        # A grid of one column. After the frame, each cell has a padding block.
+        padding = b"\x7a\x80\x80\x80\x04" + bytes(1 << 23)
+        grid = struct.pack(">4B2H", 0, 0, count - 1, 0, 64, 64 * count)
+        cell = [coded, (added + len(grid), len(padding))]
+        return _avif_with_items(
+            avif,
+            grid + padding,
+            [b"grid", *[b"av01"] * count],
+            _places([(added, len(grid))], *[cell] * count),
+            [size, config, _bmff(b"ispe", struct.pack(">3I", 0, 64, 64 * count))],
+            [b"\3", *[b"\1\x82"] * count],
+            _bmff(
+                b"dimg", struct.pack(f">{count + 2}H", 1, count, *range(2, count + 2))
+            ),
+        )
+    if kind == "exif":
+        exif = struct.pack("<I2sHI", 0, b"II", 42, 8) + bytes(1 << 23)
+        half = len(exif) // 2
+        halves = [(added, half), (added + half, half)]
+        return _avif_with_items(
+            avif,
+            exif,
+            [b"av01", *[b"Exif"] * count],
+            _places([coded], *[halves] * count),
+            [size, config],
+            [b"\1\x82"],
+            *(_bmff(b"cdsc", struct.pack(">3H", i, 1, 1)) for i in range(2, count + 2)),
+        )
     raise ValueError(kind)
 
 
@@ -567,6 +597,8 @@ def _avif_naming_data_again(kind: str, count: int) -> bytes:
     "kind, count, shape",
     [
         ("unknown-property", 130, (64, 64, 3)),
+        ("cells", 160, (64 * 160, 64, 3)),
+        ("exif", 160, (64, 64, 3)),
     ],
 )
 def test_an_avif_naming_data_again_does_not_store_it_again(
