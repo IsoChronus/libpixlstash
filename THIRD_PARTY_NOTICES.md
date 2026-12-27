@@ -19,9 +19,10 @@ The ports were changed from the originals: they are rewritten in Rust, cover
 
 ## Native libraries
 
-These are linked into the module as they are, not ported. Each is built from
-the exact source named in `native/build.py`: a release tarball checked by its
-SHA-256, or a commit checked by its full id. `build.py` copies each one's
+These are linked into the module, not ported. Each is built from the exact
+source named in `native/build.py`: a release tarball checked by its SHA-256,
+or a commit checked by its full id. The script then makes one small
+change to libavif and, on Windows, two to dav1d. It copies each library's
 licence file into `licenses/` next to the built libraries, and a built wheel
 must carry those files.
 
