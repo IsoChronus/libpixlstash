@@ -207,6 +207,8 @@ def _transparent_cases(folder: str) -> list[str]:
     key = struct.pack(">3H", 3, 4, 5)
     write("rgb16-key.png", _png(wide[:, :, :3], 16, 2, (b"tRNS", key)))
     save("exact.webp", rgba, lossless=True, exact=True)
+    # With EXIF, the file and the picture in it each say if there is alpha.
+    save("exif.webp", rgba, lossless=True, exact=True, exif=turned.tobytes())
     save("lossy.webp", rgba, quality=80)
     save("rgba.avif", rgba)
     save("rgba.heic", rgba)

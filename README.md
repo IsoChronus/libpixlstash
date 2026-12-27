@@ -275,8 +275,7 @@ work moves here, off the GIL.
   picture then fails with a `ValueError`, because the crate applies no ICC
   profile. In both modes, a `ValueError` does not always mean a damaged
   file. Pillow opens some files that fail here, for example a fax or planar
-  TIFF, a 12-bit grey TIFF, and a lossy WebP marked as transparent without
-  any transparency data. The top of `src/tiff.rs` names the TIFFs.
+  TIFF and a 12-bit grey TIFF. The top of `src/tiff.rs` names the TIFFs.
 - `clip_prepare_frames(frames)`, the same for frames already decoded, such
   as a video's, and `dhash(image)` for one picture.
 - `pixlstash_tagger_prepare_files(paths, faces, crop_size, face_scale,
