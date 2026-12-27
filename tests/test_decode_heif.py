@@ -392,7 +392,8 @@ def _av1(mode: str) -> tuple[bytes, bytes]:
 
 def _avif_of_items(items, references=(), order="", group=(), places=()) -> bytes:
     """An AVIF that lists ``items``, each an id and a kind. The first is the
-    picture: one frame, or a grid of at most 256 rows.
+    picture: one frame, or a grid of at most 256 rows. The kind of an Exif item
+    is its data, as a tuple of the parts to store.
 
     ``references`` are (type, from id, to ids). ``order`` is the order of the
     boxes that name items, ``group`` the ids in an ``altr`` group, and
@@ -413,21 +414,31 @@ def _avif_of_items(items, references=(), order="", group=(), places=()) -> bytes
     # The type, data and properties of each kind. 0x80 marks a property a
     # reader must know.
     kinds = {
-        "colour": (b"av01", colour, b"\1\x82"),
-        "alpha": (b"av01", grey, b"\1\x83\4"),
-        "alpha without av1C": (b"av01", grey, b"\1\4"),
-        "colour, 40 properties": (b"av01", colour, b"\1" * 39 + b"\x82"),
-        "grid": (b"grid", grid, b"\5"),
+        "colour": (b"av01", (colour,), b"\1\x82"),
+        "alpha": (b"av01", (grey,), b"\1\x83\4"),
+        "alpha without av1C": (b"av01", (grey,), b"\1\4"),
+        "colour, 40 properties": (b"av01", (colour,), b"\1" * 39 + b"\x82"),
+        "grid": (b"grid", (grid,), b"\5"),
     }
-    data = colour + grey + grid
-    listed = [(i, *kinds.get(kind, (kind.encode(), colour, b""))) for i, kind in items]
+    listed = [
+        (i, b"Exif", kind, b"")
+        if isinstance(kind, tuple)
+        else (i, *kinds.get(kind, (kind.encode(), (colour,), b"")))
+        for i, kind in items
+    ]
+    exif = (part for _, kind, parts, _ in listed if kind == b"Exif" for part in parts)
+    stored = list(dict.fromkeys([colour, grey, grid, *exif]))
+    data = b"".join(stored)
 
     def meta(start: int) -> bytes:
         """The ``meta`` box, for a file whose data starts at ``start``."""
-        at = {part: start + data.index(part) for part in (colour, grey, grid)}
+        at = {
+            part: struct.pack(">II", start + data.index(part), len(part))
+            for part in stored
+        }
         extents = [
-            struct.pack(">IHHHII", i, 0, 0, 1, at[part], len(part))
-            for i, _, part, _ in listed
+            struct.pack(">IHHH", i, 0, 0, len(parts)) + b"".join(at[p] for p in parts)
+            for i, _, parts, _ in listed
         ]
         extents += [struct.pack(">IHHH", i, 0, 0, 0) for i in places]
         infos = [
@@ -580,6 +591,45 @@ def test_an_avif_with_many_items_opens_quickly(kind, tmp_path):
     seconds = time.monotonic() - start
     assert seconds < 5, seconds
     assert isinstance(outcome, str) == (kind == "alpha-of-each-cell"), outcome
+
+
+def test_an_avif_with_many_exif_items_opens_quickly(tmp_path):
+    """libavif joined, searched and copied the bytes of every Exif item, and
+    kept only the last. The file of 1.7 MB at the end took it 20 seconds and
+    more to open. A few items first, which must open as in Pillow."""
+
+    def exif(*cuts: int, zeros: int = 0, wrong: int = 0) -> tuple[bytes, ...]:
+        """An Exif item, cut into parts at ``cuts``. Its first four bytes say
+        where the TIFF header is, ``wrong`` bytes away."""
+        data = struct.pack(">I", zeros + 6 + wrong) + bytes(zeros) + _exif(1)
+        return tuple(data[a:b] for a, b in zip((0, *cuts), (*cuts, None)))
+
+    def avif(kinds) -> bytes:
+        items = list(enumerate(kinds, 2))
+        return _avif_of_items([*ONE, *items], [("cdsc", i, [1]) for i, _ in items])
+
+    good, far = exif(), exif(zeros=2_000)  # Pillow loads the first only.
+    pair = (exif(zeros=300)[0] + far[0],)  # The next item starts inside this one.
+    unloadable = (good[0][:16],)  # by Pillow, though libavif accepts it
+    path = tmp_path / "exif.avif"
+    for outcome, *kinds in (
+        ("same", good, far, far, exif(2, 11, 13), exif(2_012, zeros=2_000), good),
+        ("same", pair, far, pair, good),
+        ("same", unloadable, good),
+        ("both refuse", good, unloadable),
+        ("both refuse", good, exif(wrong=1), good),
+        ("both refuse", far, far, exif(zeros=2_000, wrong=-1), good),
+        ("both refuse", far, far, (far[0][:2_000],), good),
+    ):
+        path.write_bytes(avif(kinds))
+        assert _compare(str(path)) == outcome, kinds
+
+    path.write_bytes(avif([*[exif(zeros=1_000_000)] * 11_000, good]))
+    start = time.monotonic()
+    outcome = _ours(str(path))
+    seconds = time.monotonic() - start
+    assert seconds < 5, seconds
+    assert not isinstance(outcome, str), outcome
 
 
 def _avif_animation(in_chunks, chunks: int, frames: int, unknown: int = 0) -> bytes:
