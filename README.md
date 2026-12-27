@@ -269,7 +269,7 @@ work moves here, off the GIL.
   the inputs, the hashes, and for each picture that failed its exception:
   `OSError` with its `errno` for a file that cannot be read, `MemoryError`,
   `ValueError` for one that does not decode, `Cancelled` for one a
-  cancelled batch did not start. The others are still made.
+  cancelled batch did not finish. The others are still made.
 - `clip_prepare_frames(frames)`, the same for frames already decoded, such
   as a video's, and `dhash(image)` for one picture.
 - `pixlstash_tagger_prepare_files(paths, faces, crop_size, face_scale,
@@ -287,6 +287,7 @@ work moves here, off the GIL.
   cancel)`, the same for the WD14 tagger, whose input is the padded square
   in BGR.
 - `Cancel()` is the flag a batch checks between pictures.
+  A JPEG being decoded stops too. Other formats finish the picture under way.
 
 `tests/test_prepare.py` compares them with the task's own Python on every
 format the crate reads.
