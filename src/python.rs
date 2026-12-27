@@ -853,6 +853,49 @@ fn pixlstash_tagger_prepare_files<'py>(
     })
 }
 
+/// [`pixlstash_tagger_prepare_files`] for the WD14 tagger.
+///
+/// ``full`` is WD14's input: a ``uint8`` **BGR** array of shape ``(len(paths),
+/// size, size, 3)``, each whole picture on a white square. Its numbers are the
+/// ones ``wd14_preprocess`` gives, so ``full.astype(numpy.float32)`` is what
+/// the model takes. ``crops`` stays RGB. The other arguments and results are
+/// the same, and so are the rules for a wrong ``faces`` entry and for an
+/// animated file.
+///
+/// A picture with a side over 32,768 pixels is a ``ValueError``, as in
+/// ``wd14_preprocess``, and it gives no crop.
+#[pyfunction]
+#[pyo3(signature = (paths, size = preprocess::WD14_IMAGE_SIZE, faces = None, crop_size = 320, face_scale = None, workers = None, cancel = None))]
+#[expect(clippy::too_many_arguments, reason = "each is an argument in Python")]
+fn wd14_prepare_files<'py>(
+    py: Python<'py>,
+    paths: Vec<PathBuf>,
+    size: usize,
+    faces: Option<Vec<Option<FaceBox>>>,
+    crop_size: usize,
+    face_scale: Option<f64>,
+    workers: Option<usize>,
+    cancel: Option<Py<Cancel>>,
+) -> PyResult<TaggerArrays<'py>> {
+    no_panic(|| {
+        let crops = faces.as_deref().map(|faces| QualityCrops {
+            faces,
+            size: crop_size,
+            face_scale,
+        });
+        let crops = crops.as_ref();
+        tagger_arrays(
+            py,
+            &paths,
+            size,
+            crops,
+            workers,
+            cancel.as_ref(),
+            |n, flag| prepare::wd14_prepare_files(&paths, size, crops, n, flag),
+        )
+    })
+}
+
 fn model_error(err: ModelError) -> PyErr {
     PyRuntimeError::new_err(err.to_string())
 }
@@ -1110,6 +1153,7 @@ fn libpixlstash(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(clip_prepare_frames, m)?)?;
     m.add_function(wrap_pyfunction!(dhash, m)?)?;
     m.add_function(wrap_pyfunction!(pixlstash_tagger_prepare_files, m)?)?;
+    m.add_function(wrap_pyfunction!(wd14_prepare_files, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(gif_is_animated, m)?)?;
     m.add_function(wrap_pyfunction!(load_onnxruntime, m)?)?;

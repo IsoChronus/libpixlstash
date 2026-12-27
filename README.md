@@ -257,6 +257,9 @@ work moves here, off the GIL.
   `None` for what it shows. That is not an exception. Only the first frame of
   an animated file is used, as Pillow gives it. A caller who needs the video
   path's frame must send such files there.
+- `wd14_prepare_files(paths, size, faces, crop_size, face_scale, workers,
+  cancel)`, the same for the WD14 tagger, whose input is the padded square
+  in BGR.
 - `Cancel()` is the flag a batch checks between pictures.
 
 `tests/test_prepare.py` compares them with the task's own Python on every

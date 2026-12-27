@@ -336,6 +336,28 @@ pub fn pixlstash_tagger_prepare_files(
     })
 }
 
+/// [`pixlstash_tagger_prepare_files`] for the WD14 tagger, whose input is the
+/// whole picture on a white square of `size` pixels, in BGR: the numbers
+/// [`preprocess::wd14_preprocess`] gives, as `u8`. The crops stay RGB.
+///
+/// A picture with a side over [`preprocess::WD14_MAX_PADDED_SIDE`] fails, and
+/// its crop with it.
+///
+/// # Panics
+///
+/// When `crops` does not have one face entry for each path.
+pub fn wd14_prepare_files(
+    paths: &[PathBuf],
+    size: usize,
+    crops: Option<&QualityCrops>,
+    workers: usize,
+    cancel: &AtomicBool,
+) -> Vec<Result<TaggerPrepared, PrepareError>> {
+    tagger_prepare_files(paths, crops, workers, cancel, |picture| {
+        preprocess::wd14_square(picture.into(), size)
+    })
+}
+
 /// The part of the tag task's work that its taggers share. `full` makes a
 /// tagger's input from the upright picture.
 fn tagger_prepare_files(

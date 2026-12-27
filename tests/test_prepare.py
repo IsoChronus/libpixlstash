@@ -27,6 +27,7 @@ from reference import (
     exif_transposed,
     pixlstash_tagger_input,
     quality_crop,
+    wd14_preprocess,
 )
 
 pillow_heif.register_heif_opener()
@@ -219,6 +220,15 @@ def _upright(path: str) -> Image.Image:
         return exif_transposed(image).convert("RGB")
 
 
+def _faces(pictures: list) -> list:
+    """A face box for two pictures in three. It lies left of the centre and high,
+    so a picture turned the wrong way gives another crop."""
+    return [
+        None if i % 3 == 0 else (0.1 * w, 0.2 * h, 0.4 * w, 0.4 * h)
+        for i, (w, h) in enumerate(picture.size for picture in pictures)
+    ]
+
+
 # The two settings the tag task runs with: crop_size and face_scale.
 CROPS = [(320, None), (512, 1.4)]
 
@@ -228,12 +238,7 @@ def test_every_picture_gives_the_tagger_its_input_and_crop(
     cases, crop_size, face_scale
 ):
     pictures = [_upright(path) for path in cases]
-    # Every third picture has no face. The others' lies left of the centre and
-    # high, so a picture turned the wrong way gives another crop.
-    faces = [
-        None if i % 3 == 0 else (0.1 * w, 0.2 * h, 0.4 * w, 0.4 * h)
-        for i, (w, h) in enumerate(picture.size for picture in pictures)
-    ]
+    faces = _faces(pictures)
     full, crops, kinds, errors = libpixlstash.pixlstash_tagger_prepare_files(
         cases, faces, crop_size, face_scale, workers=4
     )
@@ -353,3 +358,29 @@ def test_an_argument_the_tagger_functions_cannot_use_is_a_value_error(cases, wro
         libpixlstash.pixlstash_tagger_prepare_files(
             cases[:1], **{"faces": [None], **wrong}
         )
+
+
+def test_every_picture_gives_wd14_its_bgr_square_and_the_same_crop(cases):
+    pictures = [_upright(path) for path in cases]
+    faces = _faces(pictures)
+    full, *crops, errors = libpixlstash.wd14_prepare_files(cases, 448, faces, 512, 1.4)
+    assert errors == {}
+    assert full.shape == (len(cases), 448, 448, 3) and full.dtype == np.uint8
+    for i, picture in enumerate(pictures):
+        assert np.array_equal(full[i], wd14_preprocess(picture)), cases[i]
+    _, *want, _ = libpixlstash.pixlstash_tagger_prepare_files(cases, faces, 512, 1.4)
+    assert np.array_equal(crops[0], want[0]) and crops[1] == want[1]
+
+
+def test_wd14_refuses_a_side_it_cannot_pad_and_a_size_of_zero(cases, tmp_path):
+    strip = str(tmp_path / "strip.png")
+    Image.new("RGB", (32769, 2), "red").save(strip)
+    paths = [strip, cases[0]]
+    full, crops, kinds, errors = libpixlstash.wd14_prepare_files(
+        paths, 100, [None, None]
+    )
+    assert list(errors) == [0] and isinstance(errors[0], ValueError)
+    assert not full[0].any() and not crops[0].any() and kinds == [None, "centre"]
+    assert np.array_equal(full[1], wd14_preprocess(_upright(cases[0]), 100))
+    with pytest.raises(ValueError):
+        libpixlstash.wd14_prepare_files(cases[:1], 0)
