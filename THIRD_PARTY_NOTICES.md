@@ -26,6 +26,9 @@ a grid's cells do not all stay in memory. On Windows it also changes dav1d for
 Microsoft's compiler. It copies each library's licence file into `licenses/`
 next to the built libraries, and a built wheel must carry those files.
 
+`build.py` also changes libavif before the build, so that a small file cannot
+make it store the same data many times.
+
 | Library | Version | Licence | Used for |
 |---|---|---|---|
 | libheif | 1.23.7 | LGPL-3.0-or-later | HEIC and HEIF |
