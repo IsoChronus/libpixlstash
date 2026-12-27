@@ -542,7 +542,10 @@ def _avif_naming_data_again(kind: str, count: int) -> bytes:
     """A small AVIF that names the same data ``count`` times."""
     out = io.BytesIO()
     photo = _photo(np.random.default_rng(3), random.Random(3), 64, 64).convert("RGB")
-    photo.save(out, "AVIF", quality=60, speed=10)
+    # The pictures of an animation do not need these items.
+    animated = {"save_all": True, "append_images": [photo.rotate(90)]}
+    more = animated if kind == "empty-places" else {}
+    photo.save(out, "AVIF", quality=60, speed=10, **more)
     avif = out.getvalue()
     frame = avif.index(b"mdat") + 4
     coded = (frame, len(avif) - frame)
@@ -589,6 +592,17 @@ def _avif_naming_data_again(kind: str, count: int) -> bytes:
             [b"\1\x82"],
             *(_bmff(b"cdsc", struct.pack(">3H", i, 1, 1)) for i in range(2, count + 2)),
         )
+    if kind == "empty-places":
+        # The offset and the length of a place take 0 bytes each.
+        return _avif_with_items(
+            avif,
+            b"",
+            [b"av01"],
+            struct.pack(">IHH", 0, 0, count)
+            + b"".join(struct.pack(">3H", i + 1, 0, 65535) for i in range(count)),
+            [size, config],
+            [b"\1\x82"],
+        )
     raise ValueError(kind)
 
 
@@ -599,6 +613,7 @@ def _avif_naming_data_again(kind: str, count: int) -> bytes:
         ("unknown-property", 130, (64, 64, 3)),
         ("cells", 160, (64 * 160, 64, 3)),
         ("exif", 160, (64, 64, 3)),
+        ("empty-places", 1200, (64, 64, 3)),
     ],
 )
 def test_an_avif_naming_data_again_does_not_store_it_again(

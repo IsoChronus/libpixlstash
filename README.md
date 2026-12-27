@@ -161,7 +161,8 @@ Memory is bounded where a small file could ask for much of it:
 - `native/build.py` changes libavif so that a small file cannot make it
   store the same data many times. An item property that libavif does not know
   is not copied to each item. When an item's data lies in several places in
-  the file, the joined copy is freed once it is used.
+  the file, the joined copy is freed once it is used. Places that take no
+  bytes in the file are stored once for each item.
 - Where to expect `MemoryError`: under a process memory limit such as
   `RLIMIT_AS`, and on Windows, where memory is committed when it is
   reserved. On Linux and macOS without a limit, reserving rarely fails, and

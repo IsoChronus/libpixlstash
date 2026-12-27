@@ -413,6 +413,31 @@ def _patch_libavif_joined_data(avif: Path) -> None:
     )
 
 
+def _patch_libavif_empty_extents(avif: Path) -> None:
+    """Keep one of an item's extents when they take no space in the file.
+
+    An extent is a place in the file where an item has data. The file can say
+    that its index, offset and length take 0 bytes each. An item's extents are
+    then all the same and empty, and it can claim 65,535 of them in 6 bytes.
+    libavif stored each one. One is enough to mark the item as listed.
+
+    libavif's open pull request 3372 refuses such a file. That is not used: the
+    pictures of an animation do not need these items, and Pillow opens it.
+    """
+    _patch_once(
+        avif / "src" / "read.c",
+        """\
+        for (int extentIter = 0; extentIter < extentCount; ++extentIter) {
+""",
+        """\
+        if (extentCount > 1 && !indexSize && !offsetSize && !lengthSize) {
+            extentCount = 1; // libpixlstash: the others are the same and empty.
+        }
+        for (int extentIter = 0; extentIter < extentCount; ++extentIter) {
+""",
+    )
+
+
 def _cmake(
     source: Path, build: Path, prefix: Path, options: list[str], jobs: int
 ) -> None:
@@ -551,6 +576,7 @@ def main() -> None:
     _checkout("libyuv", avif / "ext" / "libyuv")
     _patch_libavif_unknown_properties(avif)
     _patch_libavif_joined_data(avif)
+    _patch_libavif_empty_extents(avif)
     _cmake(avif, builds / "libavif", prefix, LIBAVIF_OPTIONS, args.jobs)
     for name in ("yuv", "dav1d"):
         if not any((prefix / "lib").glob(f"*{name}.*")):
