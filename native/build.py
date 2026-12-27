@@ -490,6 +490,202 @@ def _patch_libavif_chunk_search(avif: Path) -> None:
     )
 
 
+def _patch_libavif_metadata_search(avif: Path) -> None:
+    """Read the bytes of an AVIF's Exif and XMP items once, not once per item.
+
+    Thousands of items can name the same bytes. libavif joined, searched and
+    copied them for each item, and then kept only the last Exif and the last
+    XMP. Now it goes through the items twice:
+
+    - The first round checks every item, in the same order and for the same
+      errors, and copies nothing. The search for the TIFF header skips the
+      blocks of 256 bytes in which an earlier item found that none ends.
+    - The second round reads the two items that are kept, as before.
+
+    The search reads the file as one buffer, as ``avif_shim.c`` gives it to
+    libavif. libavif has no change for this, in a release or in a pull request.
+    """
+    read = avif / "src" / "read.c"
+    _patch_once(
+        read,
+        """\
+    avifRWData idat;
+
+""",
+        """\
+    avifRWData idat;
+    avifRWData cleanBlocks; // libpixlstash: see avifDecoderItemCheckExif()
+
+""",
+    )
+    _patch_once(
+        read,
+        """\
+    avifRWDataFree(&meta->idat);
+    avifArrayDestroy(&meta->sampleTransformExpression);
+""",
+        """\
+    avifRWDataFree(&meta->idat);
+    avifRWDataFree(&meta->cleanBlocks);
+    avifArrayDestroy(&meta->sampleTransformExpression);
+""",
+    )
+    _patch_once(
+        read,
+        """\
+    if (item->mergedExtents.data && !item->partialMergedExtents) {
+""",
+        """\
+    // libpixlstash: if |outData| is NULL, this only checks that the item can be read.
+    if (outData != NULL && item->mergedExtents.data && !item->partialMergedExtents) {
+""",
+    )
+    _patch_once(
+        read,
+        """\
+    if (!singlePersistentBuffer) {
+""",
+        """\
+    if (!singlePersistentBuffer && outData != NULL) {
+""",
+    )
+    _patch_once(
+        read,
+        """\
+        } else {
+            AVIF_ASSERT_OR_RETURN(item->ownsMergedExtents);
+""",
+        """\
+        } else if (outData != NULL) {
+            AVIF_ASSERT_OR_RETURN(item->ownsMergedExtents);
+""",
+    )
+    _patch_once(
+        read,
+        """\
+    outData->data = item->mergedExtents.data + offset;
+    outData->size = readOutputSize;
+""",
+        """\
+    if (outData == NULL) {
+        return AVIF_RESULT_OK;
+    }
+    outData->data = item->mergedExtents.data + offset;
+    outData->size = readOutputSize;
+""",
+    )
+    _patch_once(
+        read,
+        """\
+// If colorId == 0 (a sentinel value as item IDs must be nonzero), accept any found EXIF/XMP metadata. Passing in 0
+""",
+        """\
+// libpixlstash: makes the checks of avifDecoderFindMetadata() on an Exif item that can be read, without joining its
+// extents. clean[i] is the number of blocks, from block i on, in which other items found that no TIFF header ends.
+static avifResult avifDecoderItemCheckExif(const avifDecoderItem * item, avifIO * io)
+{
+    avifRWData * cleanBlocks = &item->meta->cleanBlocks; // The blocks of the file, then those of idat.
+    const size_t blockCount = (size_t)io->sizeHint / 256 + 1;
+    if (cleanBlocks->data == NULL) {
+        AVIF_CHECKRES(avifRWDataRealloc(cleanBlocks, 2 * blockCount * sizeof(size_t)));
+        memset(cleanBlocks->data, 0, cleanBlocks->size);
+    }
+    size_t * clean = (size_t *)cleanBlocks->data + (item->idatStored ? blockCount : 0);
+    avifROData raw = { item->meta->idat.data, item->meta->idat.size };
+    if (!item->idatStored) {
+        AVIF_CHECKRES(io->read(io, 0, 0, (size_t)io->sizeHint, &raw));
+    }
+    uint32_t declared = 0; // The first four bytes of the item, exif_tiff_header_offset.
+    uint32_t last = 0;     // The last four bytes so far.
+    size_t place = 0;      // The place in the item.
+    for (uint32_t extentIter = 0; extentIter < item->extents.count; ++extentIter) {
+        const avifExtent * extent = &item->extents.extent[extentIter];
+        for (size_t i = 0; i < extent->size; ++i, ++place) {
+            const size_t at = (size_t)extent->offset + i;
+            if (at % 256 == 0 && i >= 3 && place >= 7 && clean[at / 256] > 0 && extent->size - i >= 256) {
+                const size_t skip = AVIF_MIN(clean[at / 256], (extent->size - i) / 256) * 256;
+                clean[at / 256] += clean[at / 256 + clean[at / 256]]; // The next item skips more at once.
+                last = (raw.data[at + skip - 3] << 16) | (raw.data[at + skip - 2] << 8) | raw.data[at + skip - 1];
+                i += skip - 1;
+                place += skip - 1;
+                continue;
+            }
+            last = (last << 8) | raw.data[at];
+            if (place == 3) {
+                declared = last;
+            } else if (place >= 7 && (last == 0x49492A00 || last == 0x4D4D002A)) { // "II*\\0" or "MM\\0*"
+                // As in avifGetExifTiffHeaderOffset(), a header in the last four bytes does not count.
+                const avifBool counts = place - 3 < AVIF_MIN(item->size - 4, UINT32_MAX);
+                return (counts && place - 7 == declared) ? AVIF_RESULT_OK : AVIF_RESULT_INVALID_EXIF_PAYLOAD;
+            }
+            if (at % 256 == 255 && i >= 258 && place >= 262) {
+                clean[at / 256] = 1;
+            }
+        }
+    }
+    return AVIF_RESULT_INVALID_EXIF_PAYLOAD;
+}
+
+// If colorId == 0 (a sentinel value as item IDs must be nonzero), accept any found EXIF/XMP metadata. Passing in 0
+""",
+    )
+    _patch_once(
+        read,
+        """\
+        // Nothing to do!
+        return AVIF_RESULT_OK;
+    }
+
+    for (uint32_t itemIndex = 0; itemIndex < meta->items.count; ++itemIndex) {
+        avifDecoderItem * item = meta->items.item[itemIndex];
+        if (!item->size) {
+""",
+        """\
+        // Nothing to do!
+        return AVIF_RESULT_OK;
+    }
+
+    // libpixlstash: |image| keeps the last Exif item and the last XMP item. Round 0 checks every item, and round 1
+    // reads those two.
+    const avifDecoderItem * lastExif = NULL;
+    const avifDecoderItem * lastXMP = NULL;
+    for (int round = 0; round < 2; ++round)
+    for (uint32_t itemIndex = 0; itemIndex < meta->items.count; ++itemIndex) {
+        avifDecoderItem * item = meta->items.item[itemIndex];
+        if (!item->size || (round == 1 && item != lastExif && item != lastXMP)) {
+""",
+    )
+    _patch_once(
+        read,
+        """\
+            avifROData exifContents;
+""",
+        """\
+            if (round == 0) {
+                AVIF_CHECKRES(avifDecoderItemRead(item, decoder->io, NULL, 0, 0, &decoder->diag));
+                AVIF_CHECKRES(avifDecoderItemCheckExif(item, decoder->io));
+                lastExif = item;
+                continue;
+            }
+            avifROData exifContents;
+""",
+    )
+    _patch_once(
+        read,
+        """\
+            avifROData xmpContents;
+""",
+        """\
+            if (round == 0) {
+                AVIF_CHECKRES(avifDecoderItemRead(item, decoder->io, NULL, 0, 0, &decoder->diag));
+                lastXMP = item;
+                continue;
+            }
+            avifROData xmpContents;
+""",
+    )
+
+
 def _patch_dav1d_for_msvc(dav1d: Path) -> None:
     """Two changes for MSVC.
 
@@ -878,6 +1074,7 @@ def main() -> None:
     _patch_libavif_item_search(avif)
     _patch_libavif_property_room(avif)
     _patch_libavif_chunk_search(avif)
+    _patch_libavif_metadata_search(avif)
     _checkout("libyuv", avif / "ext" / "libyuv")
     _patch_libavif_unknown_properties(avif)
     _patch_libavif_joined_data(avif)
