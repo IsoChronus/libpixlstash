@@ -962,6 +962,8 @@ fn decode_webp(data: &[u8]) -> Result<Image, DecodeError> {
 ///   keep their colour;
 /// - opens a file whose flags name an `EXIF`, `XMP ` or `ALPH` chunk that is
 ///   not there, or whose `ANIM` chunk is longer than it needs;
+/// - takes whether a still lossless picture has alpha from the picture's own
+///   header, whatever the flags say;
 /// - passes over an animation frame without a picture, and over every frame
 ///   of a picture whose flags do not name an animation;
 /// - counts a chunk's pad byte in the least size of an `ANIM` (6) or `ANMF`
@@ -1039,12 +1041,15 @@ fn first_picture(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
                 out.extend_from_slice(&data[..12]);
                 push(&mut out, b"VP8X", header);
                 // Only the flags for animation and alpha, and alpha only
-                // where it is.
+                // where it is. A still lossless picture's own header says so.
                 out[20] &= if animated || with_alpha.is_some() {
                     0x12
                 } else {
                     0x02
                 };
+                if !animated && kind == b"VP8L" {
+                    out[20] |= body[4] & 0x10; // `frame_size` read this byte.
+                }
                 if let Some(head) = in_frame {
                     // Its colour and loop count do not change the first frame.
                     push(&mut out, b"ANIM", &[0; 6]);
@@ -1180,6 +1185,18 @@ mod tests {
         let chunks: Vec<_> = riff_chunks(&data, true).collect();
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[1], (&b"VP8 "[..], &b"frame"[..], false));
+    }
+
+    #[test]
+    fn a_still_lossless_webp_says_itself_whether_it_is_transparent() {
+        for (flag, said) in [(0, 0), (0, 0x10), (0x10, 0), (0x10, 0x10)] {
+            let mut file = b"RIFF\x24\0\0\0WEBPVP8X\x0A\0\0\0".to_vec();
+            file.extend([flag, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            file.extend(b"VP8L\x05\0\0\0\x2F\0\0\0");
+            file.extend([said, 0]);
+            let flags = first_picture(&file).unwrap()[20];
+            assert_eq!(flags, said, "the container's flag is {flag:#x}");
+        }
     }
 
     #[test]
