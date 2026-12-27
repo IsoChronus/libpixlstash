@@ -276,6 +276,36 @@ def _checkout(name: str, target: Path) -> Path:
     return target
 
 
+def _patch_libavif_unknown_properties(avif: Path) -> None:
+    """Do not copy the item properties libavif does not know to each item.
+
+    An item can name one property many times, and many items can name the same
+    one. libavif copies the property's data each time, for a caller that reads
+    ``avifImage::properties``. Nothing here reads it, so the copies are left
+    out. An item with an unknown property that it marks as essential is still
+    ignored.
+
+    libavif's open pull request 3466 keeps the property and stores its data
+    once. This change can go when a release has that.
+    """
+    _patch_once(
+        avif / "src" / "read.c",
+        """\
+                // Will be forwarded to the user through avifImage::properties.
+                avifProperty * dstProp = (avifProperty *)avifArrayPush(&item->properties);
+                AVIF_CHECKERR(dstProp != NULL, AVIF_RESULT_OUT_OF_MEMORY);
+                dstProp->isOpaque = AVIF_TRUE;
+                memcpy(dstProp->type, srcProp->type, sizeof(dstProp->type));
+                memcpy(dstProp->u.opaque.usertype, srcProp->u.opaque.usertype, sizeof(dstProp->u.opaque.usertype));
+                AVIF_CHECKRES(
+                    avifRWDataSet(&dstProp->u.opaque.boxPayload, srcProp->u.opaque.boxPayload.data, srcProp->u.opaque.boxPayload.size));
+""",
+        """\
+                // libpixlstash: nothing reads unknown properties, so they are not copied to the item.
+""",
+    )
+
+
 def _cmake(
     source: Path, build: Path, prefix: Path, options: list[str], jobs: int
 ) -> None:
@@ -412,6 +442,7 @@ def main() -> None:
     if sys.platform == "win32":
         _patch_dav1d_for_msvc(dav1d)
     _checkout("libyuv", avif / "ext" / "libyuv")
+    _patch_libavif_unknown_properties(avif)
     _cmake(avif, builds / "libavif", prefix, LIBAVIF_OPTIONS, args.jobs)
     for name in ("yuv", "dav1d"):
         if not any((prefix / "lib").glob(f"*{name}.*")):
